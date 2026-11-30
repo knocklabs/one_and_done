@@ -1,7 +1,7 @@
 defmodule OneAndDone.PlugParserTest do
   @moduledoc false
   use ExUnit.Case
-  use Plug.Test
+  import Plug.Test
 
   alias OneAndDone.Parser
 

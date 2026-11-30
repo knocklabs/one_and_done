@@ -15,8 +15,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - elixir: "1.18"
-            erlang: "27.2"
+          - elixir: "1.20"
+            erlang: "29.0"
 
           # Oldest-supported Erlang and Elixir versions.
           - elixir: "1.14.5-otp-25"
