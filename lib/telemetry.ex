@@ -25,8 +25,6 @@ defmodule OneAndDone.Telemetry do
 
   """
 
-  require Logger
-
   @events [
     [:one_and_done, :request, :start],
     [:one_and_done, :request, :stop],

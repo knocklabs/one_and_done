@@ -1,7 +1,7 @@
 defmodule OneAndDone.PlugTest do
   @moduledoc false
   use ExUnit.Case, async: true
-  use Plug.Test
+  import Plug.Test
 
   doctest OneAndDone.Plug
 
