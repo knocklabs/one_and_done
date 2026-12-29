@@ -38,6 +38,24 @@ defmodule OneAndDone.PlugTest do
       end)
     end
 
+    def put_new(key, value, opts) do
+      ttl = Keyword.fetch!(opts, :ttl)
+      now = DateTime.utc_now()
+
+      Agent.get_and_update(__MODULE__, fn cache ->
+        with {:ok, expires_at} <- Map.fetch(cache.ttls, key),
+             :gt <- DateTime.compare(expires_at, now) do
+          {false, cache}
+        else
+          _ ->
+            {true,
+             cache
+             |> put_in([:ttls, key], DateTime.add(now, ttl, :millisecond))
+             |> put_in([:data, key], value)}
+        end
+      end)
+    end
+
     def dump do
       Agent.get(__MODULE__, fn cache -> cache end)
     end
@@ -54,6 +72,35 @@ defmodule OneAndDone.PlugTest do
     def clear do
       Agent.update(__MODULE__, fn _ -> @default_state end)
     end
+  end
+
+  defmodule BrokenPutCache do
+    @moduledoc false
+    defdelegate get(key), to: TestCache
+    defdelegate put_new(key, value, opts), to: TestCache
+    defdelegate delete(key), to: TestCache
+    def put(_key, _value, _opts), do: raise("cache unavailable")
+  end
+
+  defmodule BrokenDeleteCache do
+    @moduledoc false
+    defdelegate get(key), to: TestCache
+    defdelegate put(key, value, opts), to: TestCache
+    defdelegate put_new(key, value, opts), to: TestCache
+    def delete(_key), do: raise("cache unavailable")
+  end
+
+  # Misses on the first read, like a request that checks the cache just before another one
+  # finishes.
+  defmodule StaleFirstReadCache do
+    @moduledoc false
+    def get(key) do
+      if Process.put(:read_before?, true), do: TestCache.get(key), else: nil
+    end
+
+    defdelegate put(key, value, opts), to: TestCache
+    defdelegate put_new(key, value, opts), to: TestCache
+    defdelegate delete(key), to: TestCache
   end
 
   setup do
@@ -536,5 +583,147 @@ defmodule OneAndDone.PlugTest do
       assert ["application/json" <> _] = Plug.Conn.get_resp_header(conn, "content-type")
       assert conn.resp_body == ~s({"error": "idempotency_key_too_long"})
     end
+  end
+
+  describe "call/2 with claims" do
+    @cache_key {OneAndDone.Plug, "POST", "/hello", "abc"}
+
+    test "a second request gets a 409 while the first is being processed, then the response" do
+      first = run_request(claim_ttl: 60_000)
+      refute first.halted
+
+      second = run_request(claim_ttl: 60_000)
+      assert second.halted
+      assert second.status == 409
+      assert Plug.Conn.get_resp_header(second, "retry-after") == ["1"]
+      assert ["application/json" <> _] = Plug.Conn.get_resp_header(second, "content-type")
+
+      assert %{"error" => "A request with this idempotency key" <> _} =
+               Jason.decode!(second.resp_body)
+
+      Plug.Conn.send_resp(first, 200, "Okay!")
+
+      third = run_request(claim_ttl: 60_000)
+      assert third.status == 200
+      assert third.resp_body == "Okay!"
+      assert Plug.Conn.get_resp_header(third, "idempotent-replayed") == ["true"]
+    end
+
+    test "only one of many concurrent requests is processed" do
+      results =
+        1..50
+        |> Enum.map(fn _ -> Task.async(fn -> run_request(claim_ttl: 60_000).status end) end)
+        |> Task.await_many()
+
+      assert Enum.count(results, &is_nil/1) == 1
+      assert Enum.count(results, &(&1 == 409)) == 49
+    end
+
+    test "requests are all processed when claims are disabled" do
+      refute run_request([]).halted
+      refute run_request([]).halted
+    end
+
+    test "replays the response if the first request finishes while we claim the key" do
+      run_request(claim_ttl: 60_000) |> Plug.Conn.send_resp(200, "Okay!")
+
+      conn = run_request(claim_ttl: 60_000, cache: StaleFirstReadCache)
+      assert conn.status == 200
+      assert conn.resp_body == "Okay!"
+    end
+
+    test "releases the claim when the response isn't cached" do
+      opts = [claim_ttl: 60_000, capture_5xx_responses: false]
+
+      for status <- [400, 422, 500, 503] do
+        conn = run_request(opts)
+        refute conn.halted
+        Plug.Conn.send_resp(conn, status, "Error")
+        assert TestCache.get(@cache_key) == nil
+      end
+    end
+
+    test "doesn't release a claim that belongs to another request" do
+      conn = run_request(claim_ttl: 60_000)
+      other_claim = OneAndDone.Claim.new()
+      TestCache.put(@cache_key, other_claim, ttl: 60_000)
+
+      Plug.Conn.send_resp(conn, 400, "Error")
+      assert TestCache.get(@cache_key) == other_claim
+    end
+
+    test "still sends the response when releasing the claim fails" do
+      attach_telemetry([:one_and_done, :request, :claim_release_failed])
+
+      conn =
+        run_request(claim_ttl: 60_000, cache: BrokenDeleteCache)
+        |> Plug.Conn.send_resp(400, "Error")
+
+      assert conn.status == 400
+      assert_received {:telemetry, %{reason: %RuntimeError{}}}
+    end
+
+    test "a claim can be replaced once it expires" do
+      refute run_request(claim_ttl: 10).halted
+      Process.sleep(20)
+      refute run_request(claim_ttl: 10).halted
+    end
+
+    test "build_claim_ttl_fn enables claims per request" do
+      refute run_request(build_claim_ttl_fn: fn _conn, "abc" -> nil end).halted
+      assert TestCache.get(@cache_key) == nil
+
+      refute run_request(build_claim_ttl_fn: fn _conn, "abc" -> 60_000 end).halted
+      assert %OneAndDone.Claim{} = TestCache.get(@cache_key)
+    end
+
+    test "build_claim_ttl_fn falls back to claim_ttl" do
+      refute run_request(claim_ttl: 60_000, build_claim_ttl_fn: fn _, _ -> nil end).halted
+      assert %OneAndDone.Claim{} = TestCache.get(@cache_key)
+    end
+  end
+
+  describe "call/2 when the response can't be cached" do
+    test "raises by default" do
+      conn = run_request(cache: BrokenPutCache)
+
+      assert_raise RuntimeError, "cache unavailable", fn ->
+        Plug.Conn.send_resp(conn, 200, "Okay!")
+      end
+    end
+
+    test "sends the response and reports the failure when raise_on_cache_put_error is false" do
+      attach_telemetry([:one_and_done, :request, :cache_put, :exception])
+
+      conn =
+        run_request(cache: BrokenPutCache, raise_on_cache_put_error: false)
+        |> Plug.Conn.send_resp(200, "Okay!")
+
+      assert conn.status == 200
+      assert conn.resp_body == "Okay!"
+      assert_received {:telemetry, %{reason: %RuntimeError{}}}
+    end
+  end
+
+  defp run_request(opts) do
+    conn(:post, "/hello", Jason.encode!(%{"key" => "some-body"}))
+    |> Plug.Conn.put_req_header("idempotency-key", "abc")
+    |> Plug.Conn.put_req_header("content-type", "application/json")
+    |> Plug.run(@pre_plugs ++ [{OneAndDone.Plug, Keyword.merge([cache: TestCache], opts)}])
+  end
+
+  defp attach_telemetry(event) do
+    test_pid = self()
+    handler_id = make_ref()
+
+    # Handlers are global and tests run concurrently, so only forward our own events.
+    :telemetry.attach(
+      handler_id,
+      event,
+      fn _, _, meta, _ -> if self() == test_pid, do: send(test_pid, {:telemetry, meta}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
   end
 end

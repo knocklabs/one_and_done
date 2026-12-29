@@ -20,4 +20,23 @@ defmodule OneAndDone.Cache do
   Opts must include a TTL, given in milliseconds.
   """
   @callback put(key :: any(), value :: any(), opts :: [ttl: pos_integer()]) :: :ok
+
+  @doc """
+  Atomically store a value under the given key, only if the key isn't already set.
+
+  Returns `true` if the value was stored and `false` if the key was already set.
+  Only required when claims are enabled. See `OneAndDone.Plug`.
+
+  Opts must include a TTL, given in milliseconds.
+  """
+  @callback put_new(key :: any(), value :: any(), opts :: [ttl: pos_integer()]) :: boolean()
+
+  @doc """
+  Delete the value stored under the given key, if any.
+
+  Only required when claims are enabled. See `OneAndDone.Plug`.
+  """
+  @callback delete(key :: any()) :: :ok
+
+  @optional_callbacks put_new: 3, delete: 1
 end
