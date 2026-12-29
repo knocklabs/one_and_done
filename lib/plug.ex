@@ -154,11 +154,14 @@ defmodule OneAndDone.Plug do
 
   The claim is released if the response isn't cached (e.g. for 4xx responses), so that the client
   can try again. If the plug's before-send callback never runs, the claim is held until it expires.
-  This happens if the process is killed, or if a Phoenix controller exits or throws instead of
-  raising.
+  This happens if the process is killed, if a later plug in the pipeline raises, or if a Phoenix
+  controller exits or throws instead of raising. To avoid holding claims for requests that were
+  never processed, put plugs that can raise before this one.
 
   Claims require the cache to implement the optional `put_new/3` and `delete/1` callbacks in
-  `OneAndDone.Cache`. `Nebulex.Cache` implements both.
+  `OneAndDone.Cache`. `Nebulex.Cache` implements both, but don't use claims with its multilevel
+  adapter. Each node would keep its own copy of a claim, which isn't updated when another node
+  finishes the request.
 
   ## Telemetry
 
@@ -297,12 +300,21 @@ defmodule OneAndDone.Plug do
         cache_key = opts.cache_key_fn.(conn, idempotency_key)
         claim = Claim.new()
 
-        if opts.cache.put_new(cache_key, claim, ttl: ttl) do
+        if put_claim(conn, cache_key, idempotency_key, claim, ttl, opts) do
           handle_cache_miss(conn, idempotency_key, claim, opts)
         else
           handle_lost_claim(conn, cache_key, idempotency_key, opts)
         end
     end
+  end
+
+  defp put_claim(conn, cache_key, idempotency_key, claim, ttl, opts) do
+    opts.cache.put_new(cache_key, claim, ttl: ttl)
+  catch
+    # The cache may have stored the claim before failing (e.g. if its reply timed out).
+    kind, reason ->
+      release_claim(conn, idempotency_key, claim, opts)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   # Another request claimed the key after we checked the cache. It may have finished since then.
@@ -394,13 +406,13 @@ defmodule OneAndDone.Plug do
 
       release_claim(conn, idempotency_key, claim, opts)
     else
-      put_response(conn, idempotency_key, opts)
+      put_response(conn, idempotency_key, claim, opts)
     end
 
     conn
   end
 
-  defp put_response(conn, idempotency_key, opts) do
+  defp put_response(conn, idempotency_key, claim, opts) do
     Telemetry.span(
       [:request, :cache_put],
       %{idempotency_key: idempotency_key, conn: conn},
@@ -414,9 +426,11 @@ defmodule OneAndDone.Plug do
       end
     )
   catch
-    # The request itself succeeded, so failing the response here would invite a retry that
-    # processes it again. The span above already reported the failure.
     kind, reason ->
+      release_claim(conn, idempotency_key, claim, opts)
+
+      # The request itself succeeded, so failing the response here would invite a retry that
+      # processes it again. The span above already reported the failure.
       if opts.raise_on_cache_put_error do
         :erlang.raise(kind, reason, __STACKTRACE__)
       else

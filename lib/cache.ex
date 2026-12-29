@@ -27,6 +27,8 @@ defmodule OneAndDone.Cache do
   Returns `true` if the value was stored and `false` if the key was already set.
   Only required when claims are enabled. See `OneAndDone.Plug`.
 
+  This must be atomic across every node that shares the cache. `Nebulex.Adapters.Multilevel` isn't.
+
   Opts must include a TTL, given in milliseconds.
   """
   @callback put_new(key :: any(), value :: any(), opts :: [ttl: pos_integer()]) :: boolean()

@@ -90,6 +90,19 @@ defmodule OneAndDone.PlugTest do
     def delete(_key), do: raise("cache unavailable")
   end
 
+  # Stores the claim but fails to report it, like a cache whose reply times out.
+  defmodule BrokenPutNewCache do
+    @moduledoc false
+    defdelegate get(key), to: TestCache
+    defdelegate put(key, value, opts), to: TestCache
+    defdelegate delete(key), to: TestCache
+
+    def put_new(key, value, opts) do
+      TestCache.put_new(key, value, opts)
+      raise "cache timed out"
+    end
+  end
+
   # Misses on the first read, like a request that checks the cache just before another one
   # finishes.
   defmodule StaleFirstReadCache do
@@ -661,6 +674,30 @@ defmodule OneAndDone.PlugTest do
 
       assert conn.status == 400
       assert_received {:telemetry, %{reason: %RuntimeError{}}}
+    end
+
+    test "releases the claim when the response can't be written to the cache" do
+      opts = [claim_ttl: 60_000, cache: BrokenPutCache]
+
+      conn = run_request([raise_on_cache_put_error: false] ++ opts)
+      assert Plug.Conn.send_resp(conn, 200, "Okay!").status == 200
+      assert TestCache.get(@cache_key) == nil
+
+      conn = run_request(opts)
+
+      assert_raise RuntimeError, "cache unavailable", fn ->
+        Plug.Conn.send_resp(conn, 200, "Okay!")
+      end
+
+      assert TestCache.get(@cache_key) == nil
+    end
+
+    test "releases the claim when the cache fails after storing it" do
+      assert_raise RuntimeError, "cache timed out", fn ->
+        run_request(claim_ttl: 60_000, cache: BrokenPutNewCache)
+      end
+
+      assert TestCache.get(@cache_key) == nil
     end
 
     test "a claim can be replaced once it expires" do
