@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+* Adds `claim_ttl` and `build_claim_ttl_fn` options to prevent concurrent requests with the same idempotency key from all being processed. When set, the first request claims the key and the others get a 409 response until it finishes. Disabled by default.
+    * Requires the cache to implement `put_new/3` and `delete/1`, which `Nebulex.Cache` does. Nebulex's multilevel adapter isn't supported with claims
+* Adds `raise_on_cache_put_error` option (defaults to `true`). Set it to `false` to return the original response when it can't be written to the cache.
+* Fixes the telemetry events for writing to the cache. They were emitted as `[:one_and_done, :request, :put_cache, _]` rather than the documented `[:one_and_done, :request, :cache_put, _]`.
+* Adds `[:one_and_done, :request, :request_mismatch]` to `OneAndDone.Telemetry.events/0`
+
 ## 0.2.0
 
 * Adds `capture_5xx_responses` option (defaults to `true`) for disabling caching of 500-level responses for idempotent replay.

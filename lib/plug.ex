@@ -9,7 +9,7 @@ defmodule OneAndDone.Plug do
       ```elixir
       def deps do
         [
-          {:one_and_done, "~> 0.1.5"}
+          {:one_and_done, "~> 0.3.0"}
         ]
       end
       ```
@@ -106,7 +106,32 @@ defmodule OneAndDone.Plug do
           max_key_length: 255,
 
           # Optional: Flag to enable caching of 5xx responses. Defaults to true.
-          capture_5xx_responses: true
+          capture_5xx_responses: true,
+
+          # Optional: How long, in milliseconds, a request may hold its idempotency key while it
+          # is being processed. Defaults to nil, which disables claims.
+          #
+          # When set, the first request claims the key before it is processed. Other requests with
+          # the same key get a 409 response until the first one finishes. Set this to longer than
+          # your slowest request. See "Concurrent requests" below.
+          claim_ttl: :timer.seconds(30),
+
+          # Optional: Function reference to generate a claim TTL per request.
+          # Takes the current `Plug.Conn` as the first argument and the current
+          # `idempotency_key` as the second.
+          #
+          # If it returns anything other than a positive integer, `claim_ttl` is used.
+          #
+          # Defaults to `nil`.
+          build_claim_ttl_fn: nil,
+
+          # Optional: Whether to raise if the response can't be written to the cache.
+          # Defaults to true.
+          #
+          # When false, the client still gets the original response, but a later request with the
+          # same key will be processed again. The failure is reported through the
+          # `[:one_and_done, :request, :cache_put, :exception]` telemetry event.
+          raise_on_cache_put_error: true
       end
       ```
 
@@ -118,6 +143,25 @@ defmodule OneAndDone.Plug do
   By default, the "original-x-request-id" header is set to the value of the "x-request-id" header
   from the original request. This is useful for tracing the original request that was cached.
   One and Done sets the "idempotent-replayed" header to "true" if a cached response is returned.
+
+  ## Concurrent requests
+  By default, a response is only cached once the request has finished. If a second request with
+  the same idempotency key arrives before that, both requests are processed.
+
+  To prevent this, set `claim_ttl` (or `build_claim_ttl_fn`). One and Done then claims the key
+  before processing the request, and responds to other requests using the key with a 409 and a
+  `retry-after` header. A retry gets the original response once the first request has finished.
+
+  The claim is released if the response isn't cached (e.g. for 4xx responses), so that the client
+  can try again. If the plug's before-send callback never runs, the claim is held until it expires.
+  This happens if the process is killed, if a later plug in the pipeline raises, or if a Phoenix
+  controller exits or throws instead of raising. To avoid holding claims for requests that were
+  never processed, put plugs that can raise before this one.
+
+  Claims require the cache to implement the optional `put_new/3` and `delete/1` callbacks in
+  `OneAndDone.Cache`. `Nebulex.Cache` implements both, but don't use claims with its multilevel
+  adapter. Each node would keep its own copy of a claim, which isn't updated when another node
+  finishes the request.
 
   ## Telemetry
 
@@ -161,6 +205,7 @@ defmodule OneAndDone.Plug do
 
   @behaviour Plug
 
+  alias OneAndDone.Claim
   alias OneAndDone.Parser
   alias OneAndDone.Request
   alias OneAndDone.Telemetry
@@ -181,7 +226,10 @@ defmodule OneAndDone.Plug do
           request_matching_checks_enabled: boolean(),
           check_requests_match_fn: any,
           max_key_length: non_neg_integer(),
-          capture_5xx_responses: boolean()
+          capture_5xx_responses: boolean(),
+          claim_ttl: pos_integer() | nil,
+          build_claim_ttl_fn: any,
+          raise_on_cache_put_error: boolean()
         }
   def init(opts) do
     %{
@@ -197,7 +245,10 @@ defmodule OneAndDone.Plug do
       check_requests_match_fn:
         Keyword.get(opts, :check_requests_match_fn, &__MODULE__.matching_request?/2),
       max_key_length: validate_max_key_length!(opts),
-      capture_5xx_responses: Keyword.get(opts, :capture_5xx_responses, true)
+      capture_5xx_responses: Keyword.get(opts, :capture_5xx_responses, true),
+      claim_ttl: Keyword.get(opts, :claim_ttl),
+      build_claim_ttl_fn: Keyword.get(opts, :build_claim_ttl_fn),
+      raise_on_cache_put_error: Keyword.get(opts, :raise_on_cache_put_error, true)
     }
   end
 
@@ -228,14 +279,61 @@ defmodule OneAndDone.Plug do
       {:ok, cached_response} ->
         handle_cache_hit(conn, cached_response, idempotency_key, opts)
 
+      %Claim{} ->
+        handle_claim_conflict(conn, idempotency_key)
+
       {:error, :idempotency_key_too_long} ->
         handle_idempotency_key_too_long(conn, idempotency_key, opts)
 
       # Cache miss passes through; we cache the response in the response callback
       _ ->
-        handle_cache_miss(conn, idempotency_key, opts)
+        claim_and_process(conn, idempotency_key, opts)
     end
   end
+
+  defp claim_and_process(conn, idempotency_key, opts) do
+    case claim_ttl(conn, idempotency_key, opts) do
+      nil ->
+        handle_cache_miss(conn, idempotency_key, nil, opts)
+
+      ttl ->
+        cache_key = opts.cache_key_fn.(conn, idempotency_key)
+        claim = Claim.new()
+
+        if put_claim(conn, cache_key, idempotency_key, claim, ttl, opts) do
+          handle_cache_miss(conn, idempotency_key, claim, opts)
+        else
+          handle_lost_claim(conn, cache_key, idempotency_key, opts)
+        end
+    end
+  end
+
+  defp put_claim(conn, cache_key, idempotency_key, claim, ttl, opts) do
+    opts.cache.put_new(cache_key, claim, ttl: ttl)
+  catch
+    # The cache may have stored the claim before failing (e.g. if its reply timed out).
+    kind, reason ->
+      release_claim(conn, idempotency_key, claim, opts)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  # Another request claimed the key after we checked the cache. It may have finished since then.
+  defp handle_lost_claim(conn, cache_key, idempotency_key, opts) do
+    case opts.cache.get(cache_key) do
+      {:ok, response} -> handle_cache_hit(conn, response, idempotency_key, opts)
+      _ -> handle_claim_conflict(conn, idempotency_key)
+    end
+  end
+
+  defp claim_ttl(conn, idempotency_key, %{build_claim_ttl_fn: build_claim_ttl_fn} = opts)
+       when is_function(build_claim_ttl_fn, 2) do
+    case build_claim_ttl_fn.(conn, idempotency_key) do
+      ttl when is_integer(ttl) and ttl > 0 -> ttl
+      _ -> opts.claim_ttl
+    end
+  end
+
+  defp claim_ttl(_conn, _idempotency_key, opts), do: opts.claim_ttl
 
   defp check_cache(conn, idempotency_key, opts) do
     if opts.max_key_length > 0 and String.length(idempotency_key) > opts.max_key_length do
@@ -261,15 +359,29 @@ defmodule OneAndDone.Plug do
     end
   end
 
-  defp handle_cache_miss(conn, idempotency_key, opts) do
+  defp handle_cache_miss(conn, idempotency_key, claim, opts) do
     Telemetry.event([:request, :cache_miss], %{}, %{
       idempotency_key: idempotency_key,
       conn: conn
     })
 
     Plug.Conn.register_before_send(conn, fn conn ->
-      cache_response(conn, idempotency_key, opts)
+      cache_response(conn, idempotency_key, claim, opts)
     end)
+  end
+
+  defp handle_claim_conflict(conn, idempotency_key) do
+    Telemetry.event([:request, :claim_conflict], %{}, %{
+      idempotency_key: idempotency_key,
+      conn: conn
+    })
+
+    conn
+    |> Plug.Conn.put_resp_header("retry-after", "1")
+    |> send_error_response(
+      409,
+      "A request with this idempotency key is still being processed. Retry the request to get its response."
+    )
   end
 
   defp handle_idempotency_key_too_long(conn, idempotency_key, opts) do
@@ -285,30 +397,71 @@ defmodule OneAndDone.Plug do
     send_400_response(conn, "idempotency_key_too_long")
   end
 
-  defp cache_response(conn, idempotency_key, opts) do
+  defp cache_response(conn, idempotency_key, claim, opts) do
     if skip_cache?(conn, opts) do
       Telemetry.event([:request, :skip_put_cache], %{}, %{
         idempotency_key: idempotency_key,
         conn: conn
       })
 
-      conn
+      release_claim(conn, idempotency_key, claim, opts)
     else
-      Telemetry.span(
-        [:request, :put_cache],
-        %{idempotency_key: idempotency_key, conn: conn},
-        fn ->
-          response = Parser.build_response(conn)
-          ttl = build_ttl(conn, idempotency_key, opts)
-
-          conn
-          |> opts.cache_key_fn.(idempotency_key)
-          |> opts.cache.put({:ok, response}, ttl: ttl)
-
-          conn
-        end
-      )
+      put_response(conn, idempotency_key, claim, opts)
     end
+
+    conn
+  end
+
+  defp put_response(conn, idempotency_key, claim, opts) do
+    Telemetry.span(
+      [:request, :cache_put],
+      %{idempotency_key: idempotency_key, conn: conn},
+      fn ->
+        response = Parser.build_response(conn)
+        ttl = build_ttl(conn, idempotency_key, opts)
+
+        conn
+        |> opts.cache_key_fn.(idempotency_key)
+        |> opts.cache.put({:ok, response}, ttl: ttl)
+      end
+    )
+  catch
+    kind, reason ->
+      release_claim(conn, idempotency_key, claim, opts)
+
+      # The request itself succeeded, so failing the response here would invite a retry that
+      # processes it again. The span above already reported the failure.
+      if opts.raise_on_cache_put_error do
+        :erlang.raise(kind, reason, __STACKTRACE__)
+      else
+        :ok
+      end
+  end
+
+  defp release_claim(_conn, _idempotency_key, nil, _opts), do: :ok
+
+  # If this fails, the claim stays in place until it expires. That's better than replacing the
+  # response with an error.
+  defp release_claim(conn, idempotency_key, claim, opts) do
+    cache_key = opts.cache_key_fn.(conn, idempotency_key)
+
+    # Our claim may have expired and been replaced. This check isn't atomic with the delete, but
+    # that only matters if our claim expires between the two calls.
+    if opts.cache.get(cache_key) == claim do
+      opts.cache.delete(cache_key)
+    end
+
+    :ok
+  catch
+    kind, reason ->
+      Telemetry.event([:request, :claim_release_failed], %{}, %{
+        idempotency_key: idempotency_key,
+        conn: conn,
+        kind: kind,
+        reason: reason
+      })
+
+      :ok
   end
 
   defp skip_cache?(conn, _opts) when conn.status >= 400 and conn.status < 500, do: true
@@ -344,10 +497,12 @@ defmodule OneAndDone.Plug do
     """)
   end
 
-  defp send_400_response(conn, message) do
+  defp send_400_response(conn, message), do: send_error_response(conn, 400, message)
+
+  defp send_error_response(conn, status, message) do
     conn
     |> Plug.Conn.put_resp_content_type("application/json")
-    |> Plug.Conn.send_resp(400, ~s({"error": "#{message}"}))
+    |> Plug.Conn.send_resp(status, ~s({"error": "#{message}"}))
     |> Plug.Conn.halt()
   end
 

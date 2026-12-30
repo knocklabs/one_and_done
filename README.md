@@ -15,7 +15,7 @@ One and Done depends on having a pre-existing cache like [Nebulex](https://hexdo
 ```elixir
 def deps do
   [
-    {:one_and_done, "~> 0.2.0"}
+    {:one_and_done, "~> 0.3.0"}
   ]
 end
 ```
@@ -57,4 +57,7 @@ curl -X POST \
 
 Repeat the request with the same `Idempotency-Key` header and you will get the same response
 without the request being processed again.
+
+By default, two requests with the same key that arrive at the same time are both processed. Set the
+`claim_ttl` option to prevent this. See "Concurrent requests" in the `OneAndDone.Plug` docs.
 
